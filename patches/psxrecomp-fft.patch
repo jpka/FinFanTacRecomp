@@ -231,6 +231,19 @@ index a1e4645e..43eae197 100644
  /*
   * Request resize-driven widescreen, capped at the supplied maximum aspect.
   * The current fixed aspect continues to shape the initial game window, so a
+diff --git a/runtime/include/spu.h b/runtime/include/spu.h
+index 31bf7b96..276b5f4f 100644
+--- a/runtime/include/spu.h
++++ b/runtime/include/spu.h
+@@ -113,6 +113,8 @@ typedef struct SpuEvent {
+     uint16_t adsr_hi;
+     uint16_t vol_l;
+     uint16_t vol_r;
++    uint64_t sample;        /* SPU output-sample clock at the event */
++    uint8_t  in_exception;  /* 1 when written from an exception/IRQ handler */
+ } SpuEvent;
+ 
+ uint64_t spu_event_total(void);
 diff --git a/runtime/include/timers.h b/runtime/include/timers.h
 index 3f67ff7c..11a6c589 100644
 --- a/runtime/include/timers.h
@@ -510,7 +523,7 @@ index 06e4d483..b770dd1e 100644
              if (h > 512) h = 512;
              for (unsigned y = 0; y < h; y++) {
 diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
-index 0f5fa5d2..8e7bce83 100644
+index 0f5fa5d2..e8a74fbf 100644
 --- a/runtime/src/debug_server.c
 +++ b/runtime/src/debug_server.c
 @@ -45,6 +45,7 @@
@@ -521,23 +534,55 @@ index 0f5fa5d2..8e7bce83 100644
  
  #include <stdio.h>
  #include <stdlib.h>
-@@ -11767,6 +11768,46 @@ static void handle_turbo_loads(int id, const char *json)
+@@ -6610,12 +6611,14 @@ static void handle_spu_events(int id, const char *json)
+             "%s{\"seq\":%llu,\"frame\":%u,\"kind\":\"%s\",\"v\":%d,"
+             "\"pitch\":\"0x%04X\",\"addr\":\"0x%05X\","
+             "\"adsr_lo\":\"0x%04X\",\"adsr_hi\":\"0x%04X\","
+-            "\"vol_l\":\"0x%04X\",\"vol_r\":\"0x%04X\"}",
++            "\"vol_l\":\"0x%04X\",\"vol_r\":\"0x%04X\","
++            "\"sample\":%llu,\"exc\":%u}",
+             i == 0 ? "" : ",",
+             (unsigned long long)e->seq, e->frame, kn, (int)e->voice,
+             e->pitch, e->addr,
+             e->adsr_lo, e->adsr_hi,
+-            e->vol_l, e->vol_r);
++            e->vol_l, e->vol_r,
++            (unsigned long long)e->sample, (unsigned)e->in_exception);
+         if (n > 0) off += (size_t)n;
+     }
+     n = snprintf(out + off, cap - off, "]}");
+@@ -11767,6 +11770,69 @@ static void handle_turbo_loads(int id, const char *json)
               (unsigned long long)g_turbo_loads_frames);
  }
  
 +/* game_speed: read-only view of the player game-speed selector and of the
 + * music-clock detection (game_speed.h). key_on_irq is indexed by I_STAT bit
 + * (0 = VBlank, 4..6 = root counters 0..2); music_timer is the counter being
-+ * held at real time (-1 = none proven). */
++ * held at real time (-1 = none proven). pace_ratio is the speed the guest is
++ * actually paced at (below the selected ratio when the host cannot hold it);
++ * audio_ratio is the SPU/music clock (the paced ratio, trimmed while the
++ * output ring is away from its target fill); achieved/capacity are the last half-second window's measurements. */
 +static void handle_game_speed(int id, const char *json)
 +{
 +    extern void timers_get_dilation(int timer, uint32_t *num, uint32_t *den);
-+    (void)json;
++    /* Optional fps=60|90|120: select that speed at the next VBlank (same
++     * path as the F5 hotkey). The reply still shows the current state. */
++    const int want_fps = json_get_int(json, "fps", 0);
++    if (want_fps) {
++        int level = -1;
++        for (int l = 0; l < GAME_SPEED_LEVEL_COUNT; l++)
++            if ((int)game_speed_level_fps(l) == want_fps) level = l;
++        if (level < 0) { send_err(id, "fps must be 60, 90 or 120"); return; }
++        game_speed_request_level(level);
++    }
 +    GameSpeedStats st;
 +    uint32_t num = 1u, den = 1u, cnum = 768u, cden = 1u;
 +    game_speed_get_stats(&st);
 +    game_speed_ratio(&num, &den);
 +    game_speed_spu_cycles_per_frame(&cnum, &cden);
++    uint32_t anum = 1u, aden = 1u, onum = 1u, oden = 1u;
++    game_speed_pace_ratio(&anum, &aden);
++    game_speed_audio_ratio(&onum, &oden);
 +    char irq[256];
 +    int off = 0;
 +    for (int i = 0; i < 11 && off < (int)sizeof(irq) - 24; i++)
@@ -556,19 +601,27 @@ index 0f5fa5d2..8e7bce83 100644
 +             "\"music_timer\":%d,\"timer_dilation\":[%s],"
 +             "\"key_on_writes\":%llu,\"key_on_main\":%llu,"
 +             "\"key_on_irq\":[%s],\"key_on_irq_multi\":%llu,"
++             "\"clock_changes\":%llu,\"pace_ratio\":\"%u/%u\","
++             "\"audio_ratio\":\"%u/%u\","
++             "\"achieved_x1000\":%u,\"capacity_x1000\":%u,"
 +             "\"note\":\"%s\"}\n",
 +             id, (unsigned)game_speed_level_fps(game_speed_level()),
 +             (unsigned)game_speed_suspended(), (unsigned)num, (unsigned)den,
 +             (unsigned)cnum, (unsigned)cden, game_speed_music_timer(), dil,
 +             (unsigned long long)st.key_on_writes,
 +             (unsigned long long)st.key_on_main, irq,
-+             (unsigned long long)st.key_on_irq_multi, game_speed_music_note());
++             (unsigned long long)st.key_on_irq_multi,
++             (unsigned long long)st.clock_changes, (unsigned)anum,
++             (unsigned)aden, (unsigned)onum, (unsigned)oden,
++             (unsigned)(((uint64_t)game_speed_achieved_q12() * 1000u) / 4096u),
++             (unsigned)(((uint64_t)game_speed_capacity_q12() * 1000u) / 4096u),
++             game_speed_music_note());
 +}
 +
  /* turbo_audio_sink: opt-in host-output discard while turbo loads run. Guest
   * SPU state continues advancing; only accelerated playback samples are sunk. */
  static void handle_turbo_audio_sink(int id, const char *json)
-@@ -13809,6 +13850,7 @@ static const CmdEntry s_commands[] = {
+@@ -13809,6 +13875,7 @@ static const CmdEntry s_commands[] = {
      { "cdrom_bursts",         handle_cdrom_bursts },
      { "cdrom_timing",         handle_cdrom_timing },
      { "turbo_loads",          handle_turbo_loads },
@@ -1111,7 +1164,7 @@ index c8338220..0fce19be 100644
  
      /* Adaptive cooldown: if the handler acknowledged the interrupt (cleared
 diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
-index f1380ff6..d94d3add 100644
+index f1380ff6..a6667941 100644
 --- a/runtime/src/main.cpp
 +++ b/runtime/src/main.cpp
 @@ -24,6 +24,7 @@
@@ -1130,7 +1183,7 @@ index f1380ff6..d94d3add 100644
  static uint32_t      g_savestate_input_guard_min_until = 0;
  static uint32_t      g_savestate_input_guard_max_until = 0;
  static int           g_headless       = 0;   /* debug/CI frontend: no SDL window/audio */
-@@ -2834,10 +2836,19 @@ static void apply_netplay_local_viewport_aspect(bool netplay_enabled) {
+@@ -2834,10 +2836,30 @@ static void apply_netplay_local_viewport_aspect(bool netplay_enabled) {
   * wall-clock pacer double-blocks the vblank callback (present is before the
   * guest resumes), which shows up as MotK FMV ~30–40 FPS in netplay vs ~50+
   * offline. Force immediate swaps for the session; restore on soft-exit. */
@@ -1138,12 +1191,23 @@ index f1380ff6..d94d3add 100644
 + * stock/mod/PAL base stays in g_guest_frame_period_ms; 0 (uncapped) stays 0. */
 +static double effective_guest_frame_period_ms(void) {
 +    uint32_t num = 1u, den = 1u;
-+    game_speed_ratio(&num, &den);
++    game_speed_pace_ratio(&num, &den);
 +    return g_guest_frame_period_ms * (double)den / (double)num;
 +}
 +
  static int host_refresh_matches_guest_cadence(void) {
 -    if (g_host_refresh_hz <= 0.0 || g_guest_frame_period_ms <= 0.0)
++    /* Paced below the selected speed (game_speed.h, "Paced speed"): the
++     * wall-clock pacer must own cadence -- its wait time is how the spare
++     * capacity to move back up is measured, and a swap-held cadence has
++     * none. */
++    {
++        uint32_t sn = 1u, sd = 1u, pn = 1u, pd = 1u;
++        game_speed_ratio(&sn, &sd);
++        game_speed_pace_ratio(&pn, &pd);
++        if ((uint64_t)sn * pd != (uint64_t)pn * sd)
++            return 0;
++    }
 +    const double guest_period = effective_guest_frame_period_ms();
 +    if (g_host_refresh_hz <= 0.0 || guest_period <= 0.0)
          return 0;
@@ -1152,7 +1216,7 @@ index f1380ff6..d94d3add 100644
      return std::fabs(g_host_refresh_hz - guest_hz) <= guest_hz * 0.02;
  }
  
-@@ -2874,7 +2885,7 @@ static void refresh_host_display_cadence(int force_log, int force_probe) {
+@@ -2874,7 +2896,7 @@ static void refresh_host_display_cadence(int force_log, int force_probe) {
  
      g_host_refresh_display_idx = disp_idx;
      g_host_refresh_hz = host_hz;
@@ -1161,11 +1225,15 @@ index f1380ff6..d94d3add 100644
      if (host_refresh_matches_guest_cadence()) {
          g_frame_period_ms = 1000.0 / host_hz;
          std::printf("psxrecomp: sync-to-host-refresh: pacing to %.1f Hz panel "
-@@ -3034,6 +3045,88 @@ static void log_present_cadence(void) {
+@@ -3034,6 +3056,128 @@ static void log_present_cadence(void) {
      }
  }
  
 +/* ---- Game speed (60 / 90 / 120 FPS; see game_speed.h) ---- */
++
++/* Wall time spent waiting in the offline frame pacer (perf-counter ticks,
++ * cumulative): game_speed derives the host's spare capacity from it. */
++static uint64_t g_pacer_wait_ticks_total = 0;
 +
 +/* Present credit: above the panel's refresh only every Nth guest frame is
 + * shown, so 90/120 FPS on a 60 Hz panel does not tear or waste renders. */
@@ -1177,6 +1245,34 @@ index f1380ff6..d94d3add 100644
 +    s_frame_pacer = FramePacer{ 0 };  /* re-anchor at the new period */
 +    refresh_host_display_cadence(1, 1);
 +    log_present_cadence();
++}
++
++/* A paced-ratio change (game_speed.h, "Paced speed"): re-derive the frame
++ * period the same way refresh_host_display_cadence() does, quietly -- this
++ * can happen every few seconds in a scene whose cost keeps changing. */
++static void game_speed_apply_pace(void) {
++    s_game_speed_present_credit = 0.0;
++    g_frame_period_ms = effective_guest_frame_period_ms();
++    if (host_refresh_matches_guest_cadence() && g_host_refresh_hz > 0.0)
++        g_frame_period_ms = 1000.0 / g_host_refresh_hz;
++    s_frame_pacer = FramePacer{ 0 };  /* re-anchor at the new period */
++    apply_present_cadence();
++}
++
++/* Pace at a speed the host can hold (game_speed.h, "Paced speed"): a scene
++ * too heavy for the selected speed runs steadily at a lower one, with the SPU
++ * clock and the music counter locked to it. Called once per offline frame
++ * right after the frame pacer, so each wall sample sits on a pacer deadline
++ * while the host keeps up (a sample taken mid-frame carries several ms of
++ * workload jitter: a few percent of a half-second window). */
++static void game_speed_note_frame_paced(void) {
++    extern uint64_t psx_cycle_count;
++    if (game_speed_note_progress(psx_cycle_count, g_pacer_wait_ticks_total,
++                                 SDL_GetPerformanceCounter(),
++                                 SDL_GetPerformanceFrequency())) {
++        game_speed_apply_pace();
++        (void)game_speed_update();   /* music counter follows at once */
++    }
 +}
 +
 +static void game_speed_announce(void) {
@@ -1209,6 +1305,14 @@ index f1380ff6..d94d3add 100644
 + * authentic, and keep the music-clock counter in step with detection. */
 +static void game_speed_on_vblank(void) {
 +    static int xa_hold = 0;
++    const int requested = game_speed_take_request();
++    if (requested >= 0 && requested != game_speed_level() &&
++        !psx_netplay_active()) {
++        (void)game_speed_set_level(requested);
++        game_speed_apply_cadence();
++        (void)game_speed_update();
++        game_speed_announce();
++    }
 +    if (cdrom_xa_stream_active())
 +        xa_hold = 90;           /* bridge gaps between XA sectors/movies */
 +    else if (xa_hold > 0)
@@ -1250,7 +1354,17 @@ index f1380ff6..d94d3add 100644
  static void netplay_host_present_uncap(void) {
      g_netplay_vsync_forced_off = 1;
      apply_present_cadence();
-@@ -3206,6 +3299,18 @@ static void sdl_audio_pump(bool discard_output = false) {
+@@ -3193,6 +3337,9 @@ static void sdl_audio_pump(bool discard_output = false) {
+         }
+         queued = (uint32_t)st.last_fill_ms;
+         host_queue_ok = 1;
++        /* Above 1x the SPU clock leans on this to refill a drained ring
++         * (game_speed.h, "Audio clock"). */
++        game_speed_note_audio_fill(st.last_fill_ms, s_drc.cfg.target_ms);
+     }
+ 
+     /* Faithful sample budget: the SPU is clocked by the GUEST, not by host
+@@ -3206,6 +3353,23 @@ static void sdl_audio_pump(bool discard_output = false) {
      static uint64_t last_cycles = 0;
      static uint64_t cycle_carry = 0;
      const uint64_t now_cycles = psx_cycle_count;
@@ -1262,14 +1376,19 @@ index f1380ff6..d94d3add 100644
 +    game_speed_spu_cycles_per_frame(&spu_cpf_num, &spu_cpf_den);
 +    static uint32_t last_cpf_num = 768u, last_cpf_den = 1u;
 +    if (spu_cpf_num != last_cpf_num || spu_cpf_den != last_cpf_den) {
-+        cycle_carry = 0;
++        /* Keep the fraction of a frame already accumulated (carry / num):
++         * the clock above 1x is retuned often, and dropping it at each change
++         * would lose up to a sample every time. */
++        cycle_carry = last_cpf_num
++                    ? cycle_carry * spu_cpf_num / last_cpf_num : 0;
++        if (cycle_carry >= spu_cpf_num) cycle_carry = spu_cpf_num - 1u;
 +        last_cpf_num = spu_cpf_num;
 +        last_cpf_den = spu_cpf_den;
 +    }
      if (g_audio_cycle_resync) {
          last_cycles = now_cycles;
          cycle_carry = 0;
-@@ -3217,10 +3322,10 @@ static void sdl_audio_pump(bool discard_output = false) {
+@@ -3217,10 +3381,10 @@ static void sdl_audio_pump(bool discard_output = false) {
          return;
      }
      if (last_cycles == 0) last_cycles = now_cycles;
@@ -1283,7 +1402,7 @@ index f1380ff6..d94d3add 100644
      if (frames <= 0) return;
      if (frames > 2048 && !netplay) {
          /* Offline: a burst beyond one buffer (e.g. right after an unmute or a
-@@ -6228,6 +6333,15 @@ static void rewind_poll_toggle_buttons(void) {
+@@ -6228,6 +6392,15 @@ static void rewind_poll_toggle_buttons(void) {
      was_down = down;
  }
  
@@ -1299,7 +1418,7 @@ index f1380ff6..d94d3add 100644
  static void savestate_menu_poll_toggle_buttons(void) {
      static int was_down;
      int down = hotkey_pad_binding_down(g_hotkey_pad_save_state_menu);
-@@ -6610,6 +6724,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+@@ -6610,6 +6783,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                                                   (int)mod)) {
                      fps_telemetry_toggle();
                  }
@@ -1312,7 +1431,7 @@ index f1380ff6..d94d3add 100644
                  else if (!key_repeat &&
                           host_keymap_match_event(HOST_KEYMAP_SCANLINES,
                                                   (int)key, (int)scancode,
-@@ -6663,6 +6783,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+@@ -6663,6 +6842,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          }
          savestate_menu_poll_toggle_buttons();
          rewind_poll_toggle_buttons();
@@ -1320,7 +1439,7 @@ index f1380ff6..d94d3add 100644
          psx_rewind_note_frame();
          psx_rewind_present_tick((uint32_t)SDL_GetTicks());
          if (savestate_menu_open)
-@@ -6832,6 +6953,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+@@ -6832,6 +7012,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
      }
  #endif
  
@@ -1329,7 +1448,24 @@ index f1380ff6..d94d3add 100644
      if (g_headless) {
          ep.skip_pace = 1;
          return ep;
-@@ -7000,6 +7123,11 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+@@ -6974,10 +7156,15 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+      * resim. */
+     if (!psx_netplay_active() && !psx_selfcheck_resim_active()) {
+         uint64_t perf_start = runtime_perf_section_begin();
+-        if (!manual_turbo_active && !turbo_load_paced && present_should_wall_pace())
++        if (!manual_turbo_active && !turbo_load_paced && present_should_wall_pace()) {
++            const uint64_t wait_start = SDL_GetPerformanceCounter();
+             frame_pacer_wait(&s_frame_pacer, g_frame_period_ms);
++            g_pacer_wait_ticks_total += SDL_GetPerformanceCounter() - wait_start;
++        }
+         runtime_perf_section_end(perf_start, &g_runtime_perf.pacer_ticks);
+         latency_ring_mark(LAT_PACED);
++        if (!manual_turbo_active && !turbo_loads_active)
++            game_speed_note_frame_paced();
+ 
+         /* Low-latency input: the early sample above is now ~one pacer-wait old.
+          * Refresh the device state and re-sample right before present so the next
+@@ -7000,6 +7187,11 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
       * the actual wide compositor remains disengaged until game entry. */
      update_adaptive_widescreen();
  
@@ -1341,7 +1477,7 @@ index f1380ff6..d94d3add 100644
      /* Depth24 GP1(07h) retarget (MotK intro→crawl): keep the prior Swap for a
       * few vblanks so stale trailing VRAM never flashes on the right edge.
       * Must tick every present — gpu.c arms s_d24_present_hold and also
-@@ -10966,6 +11094,15 @@ int main(int argc, char** argv) {
+@@ -10966,6 +11158,15 @@ int main(int argc, char** argv) {
      psx_game_codegen_forward_if_built(argc, argv);
  #endif
  
@@ -1357,7 +1493,7 @@ index f1380ff6..d94d3add 100644
      /* Install crash handlers early so they catch issues during init too.
       * Writes psx_last_run_report.json on signal/SEH/atexit/fail-fast. */
      psx_crash_trace_install_handlers();
-@@ -13430,6 +13567,7 @@ session_reboot:
+@@ -13430,6 +13631,7 @@ session_reboot:
      if (g_audio_spu_hq)
          std::fprintf(stdout, "psxrecomp: SPU float-shadow enabled (verified-enhancement)\n");
      spu_init();
@@ -1366,10 +1502,22 @@ index f1380ff6..d94d3add 100644
  
      /* A disc was requested but nothing mounted. cdrom_init() is non-fatal here
 diff --git a/runtime/src/spu.c b/runtime/src/spu.c
-index 0e3c0340..fb318b32 100644
+index 0e3c0340..27ca1007 100644
 --- a/runtime/src/spu.c
 +++ b/runtime/src/spu.c
-@@ -909,7 +909,13 @@ static int16_t voice_next_sample(int idx) {
+@@ -160,6 +160,11 @@ static void spu_event_record(uint8_t kind, int voice, uint32_t addr) {
+     e->kind     = kind;
+     e->voice    = (uint8_t)voice;
+     e->addr     = addr;
++    {
++        extern int psx_get_in_exception(void);
++        e->sample       = render_frames;
++        e->in_exception = (uint8_t)(psx_get_in_exception() ? 1u : 0u);
++    }
+     if (voice >= 0 && voice < SPU_VOICE_COUNT) {
+         /* PSX voice block layout (16-bit register indices from voice base):
+          *   0=VOL_L 1=VOL_R 2=PITCH 3=START 4=ADSR_LO 5=ADSR_HI 6=CURVOL 7=LOOP */
+@@ -909,7 +914,13 @@ static int16_t voice_next_sample(int idx) {
      return (int16_t)shaped;
  }
  
@@ -1630,6 +1778,45 @@ index 2431963a..73131af2 100644
      )
      output = base / "release.zip"
      subprocess.run(
+diff --git a/runtime/tests/test_spu_end_without_repeat.c b/runtime/tests/test_spu_end_without_repeat.c
+index 65d12a42..13330cab 100644
+--- a/runtime/tests/test_spu_end_without_repeat.c
++++ b/runtime/tests/test_spu_end_without_repeat.c
+@@ -31,6 +31,8 @@ void audio_trace_event(uint16_t kind, uint32_t a, uint32_t b) {
+ }
+ 
+ void psx_irq_raise(uint32_t bit, uint32_t detail) { (void)bit; (void)detail; }
++/* spu_events stamps whether a write came from an exception handler. */
++int psx_get_in_exception(void) { return 0; }
+ 
+ uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+     (void)data;
+diff --git a/runtime/tests/test_spu_fidelity.c b/runtime/tests/test_spu_fidelity.c
+index beedfed6..799b9e13 100644
+--- a/runtime/tests/test_spu_fidelity.c
++++ b/runtime/tests/test_spu_fidelity.c
+@@ -31,6 +31,8 @@ void psx_irq_raise(uint32_t bit, uint32_t detail) {
+ }
+ 
+ uint64_t psx_get_cycle_count(void) { return 0; }
++/* spu_events stamps whether a write came from an exception handler. */
++int psx_get_in_exception(void) { return 0; }
+ void audio_trace_pcm(int tap, const int16_t *stereo, int frames) {
+     (void)tap; (void)stereo; (void)frames;
+ }
+diff --git a/runtime/tests/test_spu_pitch_zero.c b/runtime/tests/test_spu_pitch_zero.c
+index cde2ca04..a6093040 100644
+--- a/runtime/tests/test_spu_pitch_zero.c
++++ b/runtime/tests/test_spu_pitch_zero.c
+@@ -42,6 +42,8 @@ void audio_trace_event(uint16_t kind, uint32_t a, uint32_t b) {
+ }
+ 
+ void psx_irq_raise(uint32_t bit, uint32_t detail) { (void)bit; (void)detail; }
++/* spu_events stamps whether a write came from an exception handler. */
++int psx_get_in_exception(void) { return 0; }
+ 
+ uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+     (void)data;
 diff --git a/tools/compile_overlays.py b/tools/compile_overlays.py
 index c36f0169..9f8a1f2e 100644
 --- a/tools/compile_overlays.py
@@ -1694,6 +1881,7 @@ index 977802e3..c16e10e7 100755
    echo "error: missing ${STAGE_SDK}" >&2
 diff --git a/docs/beetle-oracle.md b/docs/beetle-oracle.md
 new file mode 100644
+index 00000000..4bc37daa
 --- /dev/null
 +++ b/docs/beetle-oracle.md
 @@ -0,0 +1,89 @@
@@ -1788,6 +1976,7 @@ new file mode 100644
 +a live game or disc. The fixture includes no copyrighted game pixels or code.
 diff --git a/docs/beetle_oracle_hooks.patch b/docs/beetle_oracle_hooks.patch
 new file mode 100644
+index 00000000..8c371330
 --- /dev/null
 +++ b/docs/beetle_oracle_hooks.patch
 @@ -0,0 +1,405 @@
@@ -2198,9 +2387,10 @@ new file mode 100644
 +          if(!(SPUControl & 0x8000))
 diff --git a/runtime/include/game_speed.h b/runtime/include/game_speed.h
 new file mode 100644
+index 00000000..8e5ff0aa
 --- /dev/null
 +++ b/runtime/include/game_speed.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,169 @@
 +/*
 + * game_speed.h — player-selectable game speed (60 / 90 / 120 guest frames per
 + * second) that leaves music at its authored tempo and pitch.
@@ -2211,9 +2401,11 @@ new file mode 100644
 + * 1x instead:
 + *
 + *  1. Audio clock domain. While a faster speed is active, the SPU is rendered
-+ *     on wall-clock time (768 * ratio guest cycles per 44.1 kHz output frame)
-+ *     instead of guest time, so sample playback, pitch and envelopes stay real
-+ *     time and the host audio ring never overflows.
++ *     on wall-clock time (768 * ratio guest cycles per 44.1 kHz output frame,
++ *     where ratio is the speed the guest is paced at -- see "Paced speed" and
++ *     "Audio clock" below) instead of guest time, so sample playback, pitch
++ *     and envelopes stay real time and the host audio ring neither overflows
++ *     nor starves.
 + *
 + *  2. Sequencer clock. The runtime watches which interrupt was being serviced
 + *     when the game keyed SPU voices on. When one root counter accounts for
@@ -2261,6 +2453,11 @@ new file mode 100644
 +int      game_speed_set_level(int level);
 +/* Advance 60 -> 90 -> 120 -> 60. Returns the new level. */
 +int      game_speed_cycle(void);
++/* Debug server: ask the frontend to select `level` at the next VBlank, the
++ * same way the hotkey does. game_speed_take_request returns the pending
++ * level (and clears it), or -1 when none is pending. */
++void     game_speed_request_level(int level);
++int      game_speed_take_request(void);
 +
 +/* Replace the suspension mask. Returns 1 if the effective ratio changed. */
 +int      game_speed_set_suspended(uint32_t reasons);
@@ -2271,8 +2468,61 @@ new file mode 100644
 +/* 1 while the effective ratio is above 1x. */
 +int      game_speed_active(void);
 +
++/* ---- Paced speed: the speed the host can hold ----
++ *
++ * The selected speed is a ceiling, not a guarantee: a scene that costs more
++ * than half a 60 Hz frame of host time (FFT battles and event scenes run much
++ * of their engine through the dirty-RAM interpreter) cannot run at 120 FPS.
++ * Left to run flat out, such a scene speeds up and slows down by tens of
++ * percent from one second to the next as its workload changes, and no audio
++ * clock can follow that without starving or flooding the output ring (heard
++ * as skips around busy moments: menus, effects, sound effects).
++ *
++ * So the frontend paces the guest at a steady speed the host can actually
++ * hold -- the selected speed while it keeps up, otherwise the measured
++ * capacity less some headroom, on a coarse grid -- and the SPU clock domain
++ * and the music counter follow that paced ratio (see "Audio clock" below).
++ * Spikes are absorbed by the pacer's slack, the same way they are at 1x.
++ *
++ * Once per VBlank the frontend reports total guest cycles, total time spent
++ * waiting in the frame pacer, and a wall-clock sample. Over half-second
++ * windows the module measures the achieved speed and the host's capacity
++ * (achieved speed / fraction of wall time spent working). A gap of more than
++ * 100 ms between two reports is a host stall (pause, menu, window drag,
++ * unreported fast-forward frames) and is left out of the window. */
++
++/* Report guest progress: total guest cycles, total pacer-wait ticks and a
++ * wall-clock sample (both in ticks of `wall_freq` per second). Returns 1 if
++ * the paced ratio changed (the frontend must re-derive its frame period). */
++int      game_speed_note_progress(uint64_t guest_cycles, uint64_t idle_ticks,
++                                  uint64_t wall_ticks, uint64_t wall_freq);
++/* Paced ratio num/den: 1/1 while inactive, the selected ratio while the host
++ * holds it, otherwise the sustainable ratio (never below 1x). The frontend
++ * paces guest frames at this ratio; the audio clock and the music counter use
++ * it too. */
++void     game_speed_pace_ratio(uint32_t *num, uint32_t *den);
++/* Last complete window, x4096 (0 before the first one). Diagnostic only. */
++uint32_t game_speed_achieved_q12(void);
++uint32_t game_speed_capacity_q12(void);
++
++/* ---- Audio clock: the paced ratio, trimmed to the output ring ----
++ *
++ * The SPU clock domain and the music counter run at the paced ratio, divided
++ * by a small boost while game speed is active: when the host output ring sits
++ * more than 20 ms from its target fill (it drains in the window before a pace
++ * drop takes effect, and refills only slowly through the bridge's +/-0.5%
++ * resample trim), the SPU makes up to 6% more samples per wall second (or 2%
++ * fewer) until it is back. Pitch and tempo are unaffected: the music counter
++ * moves with the SPU, so only the buffered latency changes. Inside the band
++ * the audio ratio is exactly the paced ratio. At 60 FPS nothing is trimmed. */
++
++/* Report the output ring's fill and target, once per audio pump. */
++void     game_speed_note_audio_fill(double fill_ms, double target_ms);
++/* Audio ratio num/den used by the SPU domain and the music counter. */
++void     game_speed_audio_ratio(uint32_t *num, uint32_t *den);
++
 +/* Guest cycles per 44.1 kHz SPU output frame for the audio clock domain,
-+ * expressed as num/den: 768 * ratio. */
++ * expressed as num/den: 768 * audio ratio. */
 +void     game_speed_spu_cycles_per_frame(uint32_t *num, uint32_t *den);
 +
 +/* ---- Sequencer clock detection ---- */
@@ -2286,8 +2536,9 @@ new file mode 100644
 +/* Root counter (0..2) chosen as the music clock, or -1 when no counter is
 + * proven to drive the sequencer. */
 +int      game_speed_music_timer(void);
-+/* Re-evaluate detection and push the current dilation to the timers. Call
-+ * once per guest frame. Returns 1 if the dilated counter changed. */
++/* Re-evaluate detection and push the current dilation (the audio ratio) to
++ * the timers. Call once per guest frame. Returns 1 if the dilated counter
++ * changed. */
 +int      game_speed_update(void);
 +
 +typedef struct GameSpeedStats {
@@ -2295,6 +2546,7 @@ new file mode 100644
 +    uint64_t key_on_main;       /* outside any exception                 */
 +    uint64_t key_on_irq[11];    /* attributed to a single pending source */
 +    uint64_t key_on_irq_multi;  /* exception with several sources        */
++    uint64_t clock_changes;     /* times the held counter was switched   */
 +} GameSpeedStats;
 +void     game_speed_get_stats(GameSpeedStats *out);
 +/* Short player-facing note about how music is being kept at 1x. */
@@ -2310,6 +2562,7 @@ new file mode 100644
 +#endif /* PSX_GAME_SPEED_H */
 diff --git a/runtime/src/beetle_observe.cpp b/runtime/src/beetle_observe.cpp
 new file mode 100644
+index 00000000..e42769a2
 --- /dev/null
 +++ b/runtime/src/beetle_observe.cpp
 @@ -0,0 +1,106 @@
@@ -2421,9 +2674,10 @@ new file mode 100644
 +}
 diff --git a/runtime/src/game_speed.c b/runtime/src/game_speed.c
 new file mode 100644
+index 00000000..825d5e93
 --- /dev/null
 +++ b/runtime/src/game_speed.c
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,428 @@
 +/*
 + * game_speed.c — player-selectable 60 / 90 / 120 FPS game speed with music
 + * held at its authored tempo. See game_speed.h for the model.
@@ -2468,6 +2722,51 @@ new file mode 100644
 +static uint32_t s_applied_num = 1u, s_applied_den = 1u;
 +static int s_installed = 0;
 +
++/* Paced ratio (game_speed.h, "Paced speed"), x4096. Equal to the selected
++ * ratio until a measurement window shows the host cannot hold it. */
++#define PACE_Q_ONE 4096u
++/* Paced ratios sit on a 1/32 grid so small capacity wobbles do not retune
++ * the pacer and the audio clock every window. */
++#define PACE_Q_STEP 128u
++/* 33.8688 MHz: guest cycles per wall second at 1x (768 * 44100). */
++#define PSX_CYCLES_PER_SEC 33868800.0
++/* Measurement window, and the longest gap between two reports that counts
++ * as emulation. A longer one is a host stall (pause or savestate menu, rewind,
++ * window drag, a save, a shader compile, frames the frontend did not report
++ * such as fast-forward) and is left out of the window: counted, a 0.2-2 s
++ * stall read as lost capacity and dropped the pace, often to 1x, for the next
++ * 2 s. Six 60 Hz periods: no host worth pacing above 1x takes that long for
++ * one frame, and the pacer forgives debt from such a stall anyway. */
++#define MEASURE_WINDOW_S 0.5
++#define MEASURE_STALL_S 0.1
++/* Within this fraction below the paced ratio the host counts as holding it
++ * (pacer rounding, a short hitch the pacer is still repaying). */
++#define KEEPUP_SLACK 0.02
++/* Fraction of measured capacity used when pacing below the selected speed:
++ * the rest is slack that absorbs heavier frames, as at 1x. FFT menus and
++ * effects swing the per-frame cost by 10-20% from one second to the next. */
++#define PACE_HEADROOM 0.85
++/* Raise only after this many consecutive windows (2 s) of spare capacity,
++ * and only as far as the least capable of them allows. */
++#define PACE_RAISE_WINDOWS 4
++static uint32_t s_pace_q = PACE_Q_ONE;
++static uint32_t s_achieved_q = 0, s_capacity_q = 0;
++static int s_meas_have = 0, s_raise_votes = 0;
++static uint32_t s_raise_fit = 0;
++/* Last report, and what the open window has counted since it started. */
++static uint64_t s_meas_cycles0 = 0, s_meas_idle0 = 0, s_meas_wall0 = 0;
++static uint64_t s_win_cycles = 0, s_win_idle = 0, s_win_wall = 0;
++
++static uint32_t nominal_q(void);
++
++/* Back to the selected ratio and a fresh window (speed or suspension change,
++ * reset). */
++static void pace_reset(void) {
++    s_pace_q = nominal_q();
++    s_meas_have = 0;
++    s_raise_votes = 0;
++}
++
 +int game_speed_level(void) { return s_level; }
 +
 +uint32_t game_speed_level_fps(int level) {
@@ -2479,11 +2778,25 @@ new file mode 100644
 +    if (level < 0) level = 0;
 +    if (level >= GAME_SPEED_LEVEL_COUNT) level = GAME_SPEED_LEVEL_COUNT - 1;
 +    s_level = level;
++    pace_reset();
 +    return s_level;
 +}
 +
 +int game_speed_cycle(void) {
 +    return game_speed_set_level((s_level + 1) % GAME_SPEED_LEVEL_COUNT);
++}
++
++static int s_requested_level = -1;
++
++void game_speed_request_level(int level) {
++    if (level < 0 || level >= GAME_SPEED_LEVEL_COUNT) return;
++    s_requested_level = level;
++}
++
++int game_speed_take_request(void) {
++    const int level = s_requested_level;
++    s_requested_level = -1;
++    return level;
 +}
 +
 +void game_speed_ratio(uint32_t *num, uint32_t *den) {
@@ -2501,7 +2814,11 @@ new file mode 100644
 +    game_speed_ratio(&n0, &d0);
 +    s_suspended = reasons;
 +    game_speed_ratio(&n1, &d1);
-+    return (n0 != n1 || d0 != d1) ? 1 : 0;
++    if (n0 != n1 || d0 != d1) {
++        pace_reset();
++        return 1;
++    }
++    return 0;
 +}
 +
 +uint32_t game_speed_suspended(void) { return s_suspended; }
@@ -2512,9 +2829,158 @@ new file mode 100644
 +    return n > d;
 +}
 +
-+void game_speed_spu_cycles_per_frame(uint32_t *num, uint32_t *den) {
++static uint32_t nominal_q(void) {
 +    uint32_t n, d;
 +    game_speed_ratio(&n, &d);
++    return (uint32_t)(((uint64_t)n * PACE_Q_ONE) / d);
++}
++
++/* Highest grid ratio at or below `ratio`, clamped to [1x, nominal]. */
++static uint32_t pace_grid(double ratio, uint32_t nom) {
++    if (ratio <= 1.0) return PACE_Q_ONE;
++    uint64_t q = (uint64_t)(ratio * PACE_Q_ONE);
++    q -= q % PACE_Q_STEP;
++    if (q < PACE_Q_ONE) q = PACE_Q_ONE;
++    if (q > nom) q = nom;
++    return (uint32_t)q;
++}
++
++int game_speed_note_progress(uint64_t guest_cycles, uint64_t idle_ticks,
++                             uint64_t wall_ticks, uint64_t wall_freq) {
++    const uint32_t nom = nominal_q();
++    if (nom <= PACE_Q_ONE || wall_freq == 0) {
++        /* 1x: the guest is paced at its authentic rate; nothing to tune. */
++        s_meas_have = 0;
++        s_raise_votes = 0;
++        if (s_pace_q != nom) { s_pace_q = nom; return 1; }
++        return 0;
++    }
++    if (!s_meas_have || guest_cycles < s_meas_cycles0 ||
++        wall_ticks < s_meas_wall0 || idle_ticks < s_meas_idle0) {
++        /* First sample, or the guest clock moved back (savestate load). */
++        s_meas_have = 1;
++        s_meas_cycles0 = guest_cycles;
++        s_meas_idle0 = idle_ticks;
++        s_meas_wall0 = wall_ticks;
++        s_win_cycles = s_win_idle = s_win_wall = 0;
++        return 0;
++    }
++    const uint64_t step = wall_ticks - s_meas_wall0;
++    if ((double)step <= MEASURE_STALL_S * (double)wall_freq) {
++        uint64_t step_idle = idle_ticks - s_meas_idle0;
++        if (step_idle > step) step_idle = step;
++        s_win_cycles += guest_cycles - s_meas_cycles0;
++        s_win_idle += step_idle;
++        s_win_wall += step;
++    }   /* else: a stall, neither work nor speed */
++    s_meas_cycles0 = guest_cycles;
++    s_meas_idle0 = idle_ticks;
++    s_meas_wall0 = wall_ticks;
++    const uint64_t wall = s_win_wall;
++    const double wall_s = (double)wall / (double)wall_freq;
++    if (wall_s < MEASURE_WINDOW_S) return 0;
++    const double guest_s = (double)s_win_cycles / PSX_CYCLES_PER_SEC;
++    const uint64_t idle = s_win_idle;
++    s_win_cycles = s_win_idle = s_win_wall = 0;
++
++    const double achieved = guest_s / wall_s;
++    double busy = 1.0 - (double)idle / (double)wall;
++    if (busy < 0.05) busy = 0.05;
++    const double capacity = achieved / busy;
++    s_achieved_q = (uint32_t)(achieved * PACE_Q_ONE + 0.5);
++    s_capacity_q = (uint32_t)(capacity * PACE_Q_ONE + 0.5);
++
++    const double pace = (double)s_pace_q / PACE_Q_ONE;
++    const uint32_t fit = pace_grid(capacity * PACE_HEADROOM, nom);
++    uint32_t q = s_pace_q;
++    if (achieved < pace * (1.0 - KEEPUP_SLACK)) {
++        /* Not holding the paced ratio. A short hitch in an otherwise idle
++         * window leaves capacity high: the pacer repays it, so the ratio
++         * stays. */
++        s_raise_votes = 0;
++        if (fit < s_pace_q) q = fit;
++    } else if (fit > s_pace_q) {
++        /* Spare capacity for a higher grid step: move up once it persists,
++         * to what the least capable of those windows could hold. */
++        if (s_raise_votes == 0 || fit < s_raise_fit) s_raise_fit = fit;
++        if (++s_raise_votes >= PACE_RAISE_WINDOWS) {
++            s_raise_votes = 0;
++            q = s_raise_fit;
++        }
++    } else {
++        s_raise_votes = 0;
++    }
++    if (q == s_pace_q) return 0;
++    s_pace_q = q;
++    return 1;
++}
++
++void game_speed_pace_ratio(uint32_t *num, uint32_t *den) {
++    uint32_t n, d;
++    game_speed_ratio(&n, &d);
++    const uint32_t nom = (uint32_t)(((uint64_t)n * PACE_Q_ONE) / d);
++    if (n > d && s_pace_q < nom) {
++        /* Host cannot hold the selected speed: the sustainable ratio. */
++        n = s_pace_q > PACE_Q_ONE ? s_pace_q : PACE_Q_ONE;
++        d = PACE_Q_ONE;
++        if (n == d) n = d = 1u;
++    }
++    if (num) *num = n;
++    if (den) *den = d;
++}
++
++/* Output-ring trim (game_speed.h, "Audio clock"). Outside the deadband the
++ * SPU makes up to FILL_MAX_BOOST more (or FILL_MAX_CUT fewer) samples per
++ * wall second, proportionally to how far the ring is from its target. */
++#define FILL_DEADBAND_MS 20.0
++#define FILL_GAIN 0.06
++#define FILL_MAX_BOOST 1.06
++#define FILL_MAX_CUT 0.98
++/* Audio ratios move on a 1/1024 grid (4 units of x4096). */
++#define AUDIO_Q_STEP 4u
++static double s_fill_boost = 1.0;
++
++void game_speed_note_audio_fill(double fill_ms, double target_ms) {
++    if (!game_speed_active() || target_ms <= 0.0) {
++        s_fill_boost = 1.0;
++        return;
++    }
++    const double off = target_ms - fill_ms;
++    if (off < FILL_DEADBAND_MS && off > -FILL_DEADBAND_MS) {
++        s_fill_boost = 1.0;
++        return;
++    }
++    double b = 1.0 + FILL_GAIN * off / target_ms;
++    if (b > FILL_MAX_BOOST) b = FILL_MAX_BOOST;
++    if (b < FILL_MAX_CUT) b = FILL_MAX_CUT;
++    s_fill_boost = b;
++}
++
++void game_speed_audio_ratio(uint32_t *num, uint32_t *den) {
++    uint32_t n, d;
++    game_speed_pace_ratio(&n, &d);
++    if (s_fill_boost != 1.0 && game_speed_active()) {
++        const double r = (double)n / (double)d / s_fill_boost;
++        uint32_t q = (uint32_t)(r * PACE_Q_ONE + 0.5);
++        q -= q % AUDIO_Q_STEP;
++        if (q == 0) q = AUDIO_Q_STEP;
++        n = q;
++        d = PACE_Q_ONE;
++        if (n % PACE_Q_ONE == 0) {
++            n /= PACE_Q_ONE;
++            d = 1u;
++        }
++    }
++    if (num) *num = n;
++    if (den) *den = d;
++}
++
++uint32_t game_speed_capacity_q12(void) { return s_capacity_q; }
++uint32_t game_speed_achieved_q12(void) { return s_achieved_q; }
++
++void game_speed_spu_cycles_per_frame(uint32_t *num, uint32_t *den) {
++    uint32_t n, d;
++    game_speed_audio_ratio(&n, &d);
 +    if (num) *num = 768u * n;
 +    if (den) *den = d;
 +}
@@ -2585,8 +3051,11 @@ new file mode 100644
 +int game_speed_update(void) {
 +    s_music_timer = choose_music_timer();
 +    uint32_t n, d;
-+    game_speed_ratio(&n, &d);
-+    const int timer = (n > d) ? s_music_timer : -1;
++    game_speed_audio_ratio(&n, &d);
++    /* While a faster speed is selected the detected counter stays held, even
++     * when the audio ratio momentarily sits at 1/1 (paced at 1x): dropping
++     * and re-taking it would count as a clock change each time. */
++    const int timer = game_speed_active() ? s_music_timer : -1;
 +    if (timer == s_applied_timer &&
 +        (timer < 0 || (n == s_applied_num && d == s_applied_den)))
 +        return 0;
@@ -2595,6 +3064,7 @@ new file mode 100644
 +    if (timer >= 0)
 +        timers_set_dilation(timer, n, d);
 +    const int changed = (timer != s_applied_timer);
++    if (changed) s_stats.clock_changes++;
 +    s_applied_timer = timer;
 +    s_applied_num = n;
 +    s_applied_den = d;
@@ -2622,7 +3092,14 @@ new file mode 100644
 +    if (s_applied_timer >= 0)
 +        timers_set_dilation(s_applied_timer, 1u, 1u);
 +    s_level = GAME_SPEED_LEVEL_60;
++    s_requested_level = -1;
 +    s_suspended = 0;
++    s_pace_q = PACE_Q_ONE;
++    s_achieved_q = 0;
++    s_capacity_q = 0;
++    s_meas_have = 0;
++    s_raise_votes = 0;
++    s_fill_boost = 1.0;
 +    memset(&s_stats, 0, sizeof s_stats);
 +    s_window = 0;
 +    s_music_timer = -1;
@@ -2631,6 +3108,7 @@ new file mode 100644
 +}
 diff --git a/runtime/src/gpu_sw_attributes.h b/runtime/src/gpu_sw_attributes.h
 new file mode 100644
+index 00000000..67e394d8
 --- /dev/null
 +++ b/runtime/src/gpu_sw_attributes.h
 @@ -0,0 +1,35 @@
@@ -2671,6 +3149,7 @@ new file mode 100644
 +#endif
 diff --git a/runtime/src/gpu_wide_gradient.h b/runtime/src/gpu_wide_gradient.h
 new file mode 100644
+index 00000000..6bbbce18
 --- /dev/null
 +++ b/runtime/src/gpu_wide_gradient.h
 @@ -0,0 +1,22 @@
@@ -2698,6 +3177,7 @@ new file mode 100644
 +#endif
 diff --git a/runtime/tests/gpu_raster_beetle.json b/runtime/tests/gpu_raster_beetle.json
 new file mode 100644
+index 00000000..6bdd4e9a
 --- /dev/null
 +++ b/runtime/tests/gpu_raster_beetle.json
 @@ -0,0 +1,3141 @@
@@ -5844,6 +6324,7 @@ new file mode 100644
 +}
 diff --git a/runtime/tests/gpu_sw_probe_support.c b/runtime/tests/gpu_sw_probe_support.c
 new file mode 100644
+index 00000000..792c2174
 --- /dev/null
 +++ b/runtime/tests/gpu_sw_probe_support.c
 @@ -0,0 +1,5 @@
@@ -5854,9 +6335,10 @@ new file mode 100644
 +int psx_ws_prim_in_backdrop(void) { abort(); }
 diff --git a/runtime/tests/test_game_speed.c b/runtime/tests/test_game_speed.c
 new file mode 100644
+index 00000000..fad38cc0
 --- /dev/null
 +++ b/runtime/tests/test_game_speed.c
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,436 @@
 +/*
 + * test_game_speed.c — 60/90/120 FPS game speed with a real-time music clock.
 + *
@@ -5867,6 +6349,10 @@ new file mode 100644
 + *  2. Undilated counters behave exactly as before.
 + *  3. Detection selects a root counter only on clear key-on evidence, never a
 + *     VBlank-ticked driver, and the counter is restored to 1/1 at 60 FPS.
++ *  4. A host that cannot hold the selected speed is paced at a steady ratio
++ *     it can hold, and the SPU clock and music counter follow that ratio.
++ *  5. Above 1x the SPU clock (and the music counter with it) is trimmed to
++ *     refill or relieve the output ring; at its target it is exact.
 + *
 + * Build: links src/timers.c and src/game_speed.c with the stubs below.
 + */
@@ -6033,9 +6519,255 @@ new file mode 100644
 +    CHECK(game_speed_music_timer() == -1, "ambiguous evidence: no counter");
 +}
 +
++/* ---- Paced speed: a simulated host running the frontend's loop ----
++ *
++ * Each guest frame (1/59.94 s of guest time) costs 1/capacity of that in host
++ * work. The frame pacer (same deadline rule as frame_pacing.c, including its
++ * 12-period catch-up window) waits for the paced period; right after it the
++ * frontend reports progress and re-derives the period when the pace changes. */
++#define WALL_HZ 10000000.0
++#define FRAME_GUEST_S (1.0 / 59.94)
++static double s_cycles = 1000.0, s_wall = 1000.0, s_idle = 0.0;
++static double s_deadline = 0.0;
++static int s_pace_changes = 0;
++
++static double pace_ratio(void) {
++    uint32_t n, d;
++    game_speed_pace_ratio(&n, &d);
++    return (double)n / (double)d;
++}
++
++static void sim_frame(double capacity, double extra_work_s) {
++    const double period = FRAME_GUEST_S / pace_ratio() * WALL_HZ;
++    s_wall += (FRAME_GUEST_S / capacity + extra_work_s) * WALL_HZ;
++    s_cycles += 33868800.0 * FRAME_GUEST_S;
++    if (s_deadline == 0.0 || s_wall >= s_deadline + 12.0 * period) {
++        s_deadline = s_wall + period;          /* re-anchor, debt forgiven */
++    } else if (s_wall >= s_deadline) {
++        s_deadline += period;                  /* repaying debt unpaced */
++    } else {
++        s_idle += s_deadline - s_wall;
++        s_wall = s_deadline;
++        s_deadline += period;
++    }
++    if (game_speed_note_progress((uint64_t)s_cycles, (uint64_t)s_idle,
++                                 (uint64_t)s_wall, (uint64_t)WALL_HZ)) {
++        s_pace_changes++;
++        s_deadline = 0.0;                      /* frontend re-anchors */
++    }
++}
++
++/* Run `seconds` of wall time at a host capacity; returns the achieved
++ * guest-to-wall ratio over that span. */
++static double sim_run(double capacity, double seconds) {
++    const double w0 = s_wall, c0 = s_cycles;
++    while (s_wall - w0 < seconds * WALL_HZ) sim_frame(capacity, 0.0);
++    return ((s_cycles - c0) / 33868800.0) / ((s_wall - w0) / WALL_HZ);
++}
++
++static void test_paced_speed(void) {
++    uint32_t num, den;
++    timers_init();
++    game_speed_reset();
++    game_speed_install();
++
++    /* 60 FPS: always 1/1, whatever the host does. */
++    sim_run(0.7, 2.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 1 && den == 1, "60 FPS: paced ratio stays 1/1");
++
++    /* 120 FPS on a host with plenty of headroom: exactly the selected 2/1,
++     * with idle time in the pacer every frame. */
++    game_speed_set_level(GAME_SPEED_LEVEL_120);
++    s_pace_changes = 0;
++    const double fast = sim_run(3.0, 5.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "host holds 120 FPS: paced ratio is exactly 2/1");
++    CHECK(s_pace_changes == 0, "host holds 120 FPS: pace never retuned");
++    CHECK(fast > 1.99 && fast < 2.01, "host holds 120 FPS: guest runs at 2x");
++    game_speed_spu_cycles_per_frame(&num, &den);
++    CHECK(num == 1536 && den == 1, "host holds 120 FPS: SPU frame = 1536 cycles");
++
++    /* A heavy scene: the host can only manage 1.6x flat out. The guest is
++     * paced at a grid ratio with ~15% slack (1.34375 = 43/32), runs at
++     * exactly that, and the SPU makes 44.1 kHz of wall time. */
++    sim_run(1.6, 2.0);
++    const double heavy_pace = pace_ratio();
++    CHECK(heavy_pace > 1.33 && heavy_pace < 1.36,
++          "host capacity 1.6x: paced at ~1.34x (15% headroom)");
++    s_pace_changes = 0;
++    const double heavy = sim_run(1.6, 10.0);
++    CHECK(s_pace_changes == 0, "host capacity 1.6x: pace stays put once settled");
++    CHECK(heavy > heavy_pace - 0.002 && heavy < heavy_pace + 0.002,
++          "host capacity 1.6x: guest runs exactly at the paced ratio");
++    game_speed_spu_cycles_per_frame(&num, &den);
++    {
++        const double spu_hz = 33868800.0 * heavy / ((double)num / (double)den);
++        CHECK(spu_hz > 44050.0 && spu_hz < 44150.0,
++              "host capacity 1.6x: SPU produces 44.1 kHz of wall time");
++    }
++
++    /* A workload that swings +-15% from one half second to the next (the FFT
++     * menu case that flooded the output ring when the guest ran flat out):
++     * the pace settles once and stays, and the guest holds it. */
++    sim_run(1.5, 2.0);
++    s_pace_changes = 0;
++    double worst = 10.0;
++    for (int i = 0; i < 20; i++) {
++        const double p = pace_ratio();
++        const double a = sim_run((i & 1) ? 1.85 : 1.55, 0.5);
++        if (pace_ratio() == p && a / p < worst) worst = a / p;
++    }
++    CHECK(s_pace_changes <= 1, "swinging workload: pace retuned at most once");
++    CHECK(worst > 0.99, "swinging workload: guest never falls behind the pace");
++
++    /* The held music counter follows the paced ratio: arm RCnt2 as the
++     * detected sequencer clock and count its IRQs over one wall second. */
++    s_in_exception = 1;
++    g_irq_context_sources = 1u << 6;
++    for (int i = 0; i < 300; i++) g_spu_key_on_observer(1u);
++    s_in_exception = 0;
++    g_irq_context_sources = 0;
++    game_speed_update();
++    CHECK(game_speed_music_timer() == 2, "RCnt2 held as the music clock");
++    {
++        int zero = 0;
++        const double p = pace_ratio();
++        arm_timer2(1000);                 /* 8000 guest cycles per IRQ at 1x */
++        /* One wall second at the paced ratio; real time is 33868800 / 8000 =
++         * 4233.6 IRQs per second. */
++        const uint64_t n = run_timer2((uint64_t)(33868800.0 * p), &zero);
++        CHECK(n >= 4190 && n <= 4280,
++              "paced below 2x: music counter keeps real-time rate");
++    }
++
++    /* A host that cannot even reach 1x: never below 1/1. */
++    sim_run(0.8, 3.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 1 && den == 1, "host below 1x: paced ratio floors at 1/1");
++
++    /* Recovery: capacity returns -> back up to exact 2/1 within a few seconds. */
++    sim_run(3.0, 4.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "recovered: paced ratio back to 2/1");
++
++    /* A stall (pause, menu) is not a speed: no change. */
++    s_wall += WALL_HZ * 5.0;
++    sim_run(3.0, 1.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "stall: paced ratio unchanged");
++
++    /* Short stalls (a quick save from the savestate menu, a window drag, a
++     * shader compile) are not lost capacity either: the pace holds through
++     * them instead of dropping (to 1x for the longer ones) for 2 s. */
++    {
++        static const double stalls[] = { 0.15, 0.4, 1.0, 1.9 };
++        double lowest = 10.0;
++        for (int i = 0; i < 4; i++) {
++            sim_run(3.0, 1.3);
++            s_wall += WALL_HZ * stalls[i];
++            for (int k = 0; k < 30; k++) {
++                sim_run(3.0, 0.1);
++                if (pace_ratio() < lowest) lowest = pace_ratio();
++            }
++        }
++        CHECK(lowest == 2.0, "short stalls: paced ratio never drops");
++    }
++
++    /* Frames the frontend does not report (fast-forward held for a second)
++     * leave the next window clean. */
++    s_cycles += 33868800.0 * 4.0;
++    s_wall += WALL_HZ * 1.0;
++    sim_run(3.0, 1.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "unreported fast-forward: paced ratio unchanged");
++
++    /* Savestate load moves the guest clock back: no bogus measurement. */
++    s_cycles -= 33868800.0 * 10.0;
++    sim_run(3.0, 1.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "guest clock rewind: paced ratio unchanged");
++
++    /* Suspension (XA movie) forces 1/1 and a fresh measurement. */
++    sim_run(1.6, 3.0);
++    game_speed_set_suspended(GAME_SPEED_SUSPEND_XA);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 1 && den == 1, "suspended: paced ratio 1/1");
++    game_speed_set_suspended(0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "resumed: paced ratio restarts at 2/1");
++    game_speed_reset();
++}
++
++static double audio_ratio(void) {
++    uint32_t n, d;
++    game_speed_audio_ratio(&n, &d);
++    return (double)n / (double)d;
++}
++
++/* The SPU clock leans on the output ring's fill above 1x, and the music
++ * counter moves with it; inside the deadband, and at 60 FPS, it is exact. */
++static void test_audio_fill_trim(void) {
++    uint32_t num, den;
++    timers_init();
++    game_speed_reset();
++    game_speed_install();
++
++    game_speed_note_audio_fill(0.0, 180.0);
++    game_speed_audio_ratio(&num, &den);
++    CHECK(num == 1 && den == 1, "60 FPS: drained ring does not touch the clock");
++
++    game_speed_set_level(GAME_SPEED_LEVEL_120);
++    game_speed_note_audio_fill(170.0, 180.0);
++    game_speed_audio_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "ring near target: audio ratio exactly 2/1");
++    game_speed_spu_cycles_per_frame(&num, &den);
++    CHECK(num == 1536 && den == 1, "ring near target: SPU frame = 1536 cycles");
++
++    game_speed_note_audio_fill(0.0, 180.0);
++    {
++        const double boost = 2.0 / audio_ratio();
++        CHECK(boost > 1.055 && boost < 1.065,
++              "drained ring: SPU makes ~6% more samples per wall second");
++    }
++    game_speed_note_audio_fill(270.0, 180.0);
++    {
++        const double boost = 2.0 / audio_ratio();
++        CHECK(boost > 0.975 && boost < 0.985,
++              "overfull ring: SPU makes ~2% fewer samples per wall second");
++    }
++
++    /* The held music counter runs on the same trimmed clock. */
++    s_in_exception = 1;
++    g_irq_context_sources = 1u << 6;
++    for (int i = 0; i < 300; i++) g_spu_key_on_observer(1u);
++    s_in_exception = 0;
++    g_irq_context_sources = 0;
++    game_speed_note_audio_fill(60.0, 180.0);
++    game_speed_update();
++    {
++        uint32_t tn, td, an, ad;
++        timers_get_dilation(2, &tn, &td);
++        game_speed_audio_ratio(&an, &ad);
++        CHECK((uint64_t)tn * ad == (uint64_t)an * td && tn != td,
++              "music counter dilated by the trimmed audio ratio");
++    }
++    game_speed_set_level(GAME_SPEED_LEVEL_60);
++    game_speed_note_audio_fill(60.0, 180.0);
++    game_speed_update();
++    {
++        uint32_t tn, td;
++        timers_get_dilation(2, &tn, &td);
++        CHECK(tn == 1 && td == 1, "back at 60 FPS: counter authentic");
++    }
++    game_speed_reset();
++}
++
 +int main(void) {
 +    test_dilation();
 +    test_detection();
++    test_paced_speed();
++    test_audio_fill_trim();
 +    if (failures) {
 +        printf("%d failure(s)\n", failures);
 +        return 1;
@@ -6045,6 +6777,7 @@ new file mode 100644
 +}
 diff --git a/runtime/tests/test_gpu_wide_gradient.c b/runtime/tests/test_gpu_wide_gradient.c
 new file mode 100644
+index 00000000..3923d348
 --- /dev/null
 +++ b/runtime/tests/test_gpu_wide_gradient.c
 @@ -0,0 +1,36 @@
@@ -6086,6 +6819,7 @@ new file mode 100644
 +}
 diff --git a/runtime/tests/test_gpu_wide_gradient_surface.py b/runtime/tests/test_gpu_wide_gradient_surface.py
 new file mode 100644
+index 00000000..673cedb4
 --- /dev/null
 +++ b/runtime/tests/test_gpu_wide_gradient_surface.py
 @@ -0,0 +1,87 @@
@@ -6178,6 +6912,7 @@ new file mode 100644
 +    print('12 surface cases passed: scales 1/2/4, both buffer bands and bases; canonical and centre unchanged')
 diff --git a/tools/build_beetle_oracle.ps1 b/tools/build_beetle_oracle.ps1
 new file mode 100644
+index 00000000..8fb29397
 --- /dev/null
 +++ b/tools/build_beetle_oracle.ps1
 @@ -0,0 +1,64 @@
@@ -6247,6 +6982,7 @@ new file mode 100644
 +} finally { $env:PATH = $oldPath }
 diff --git a/tools/verify_beetle_oracle.py b/tools/verify_beetle_oracle.py
 new file mode 100644
+index 00000000..3782fcbd
 --- /dev/null
 +++ b/tools/verify_beetle_oracle.py
 @@ -0,0 +1,103 @@
@@ -6355,6 +7091,7 @@ new file mode 100644
 +    main()
 diff --git a/tools/verify_gpu_raster.py b/tools/verify_gpu_raster.py
 new file mode 100644
+index 00000000..fc16c516
 --- /dev/null
 +++ b/tools/verify_gpu_raster.py
 @@ -0,0 +1,97 @@
