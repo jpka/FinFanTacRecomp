@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
@@ -16,6 +15,8 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -34,8 +35,6 @@ import java.util.concurrent.Executors;
  */
 public class LauncherActivity extends Activity {
     private static final int REQUEST_DISC = 1;
-    private static final String PREFS = "launcher";
-    private static final String KEY_TOUCH = "touch_controls";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -46,7 +45,11 @@ public class LauncherActivity extends Activity {
     private Button importButton;
     private Button playButton;
     private Switch widescreen;
-    private Switch touch;
+    private RadioGroup touchMode;
+    private RadioButton touchGestures;
+    private RadioButton touchPad;
+    private RadioButton touchOff;
+    private Button gestureSettings;
     private boolean busy;
 
     @Override
@@ -112,19 +115,38 @@ public class LauncherActivity extends Activity {
         });
         column.addView(widescreen);
 
-        touch = new Switch(this);
-        touch.setText("On-screen controls");
-        touch.setPadding(0, dp(4), 0, dp(12));
-        touch.setOnCheckedChangeListener((b, checked) ->
-                prefs().edit().putBoolean(KEY_TOUCH, checked).apply());
-        column.addView(touch);
+        TextView touchTitle = text("Touch controls", 15);
+        touchTitle.setPadding(0, dp(8), 0, 0);
+        column.addView(touchTitle);
+        touchMode = new RadioGroup(this);
+        touchGestures = radio("Gestures: no buttons drawn; drag anywhere for the stick");
+        touchPad = radio("On-screen pad");
+        touchOff = radio("None (controller or keyboard only)");
+        touchMode.addView(touchGestures);
+        touchMode.addView(touchPad);
+        touchMode.addView(touchOff);
+        touchMode.setOnCheckedChangeListener((group, id) -> {
+            String mode = id == touchPad.getId() ? ControlPrefs.MODE_PAD
+                    : id == touchOff.getId() ? ControlPrefs.MODE_OFF
+                    : ControlPrefs.MODE_GESTURES;
+            if (!mode.equals(ControlPrefs.mode(this))) ControlPrefs.setMode(this, mode);
+            gestureSettings.setEnabled(ControlPrefs.MODE_GESTURES.equals(mode));
+        });
+        column.addView(touchMode);
+
+        gestureSettings = new Button(this);
+        gestureSettings.setText("Gesture settings…");
+        gestureSettings.setOnClickListener(v ->
+                startActivity(new Intent(this, GestureSettingsActivity.class)));
+        column.addView(gestureSettings);
 
         playButton = new Button(this);
         playButton.setText("Play");
         playButton.setOnClickListener(v -> play());
         column.addView(playButton);
 
-        TextView notes = text("FFT confirms with Circle. A connected controller is used "
+        TextView notes = text("FFT confirms with Circle (a tap, with gesture controls; "
+                + "a two-finger tap is Cross). A connected controller is used "
                 + "automatically; a keyboard uses the desktop layout (WASD, J/K/U/I, Q/E, "
                 + "1/3, Enter, Backspace). Memory cards are stored in\n"
                 + AppPaths.savesDir(this).getAbsolutePath() + "\n\n"
@@ -151,7 +173,11 @@ public class LauncherActivity extends Activity {
         playButton.setEnabled(runtimeReady && discReady && !busy);
         widescreen.setEnabled(runtimeReady && !busy);
         widescreen.setChecked(ModState.isWidescreenEnabled(this));
-        touch.setChecked(prefs().getBoolean(KEY_TOUCH, true));
+        String mode = ControlPrefs.mode(this);
+        touchMode.check(ControlPrefs.MODE_PAD.equals(mode) ? touchPad.getId()
+                : ControlPrefs.MODE_OFF.equals(mode) ? touchOff.getId()
+                : touchGestures.getId());
+        gestureSettings.setEnabled(ControlPrefs.MODE_GESTURES.equals(mode));
     }
 
     private void installRuntime() {
@@ -240,7 +266,8 @@ public class LauncherActivity extends Activity {
 
     private void play() {
         Intent intent = new Intent(this, GameActivity.class);
-        intent.putExtra(GameActivity.EXTRA_TOUCH_CONTROLS, prefs().getBoolean(KEY_TOUCH, true));
+        intent.putExtra(GameActivity.EXTRA_TOUCH_MODE, ControlPrefs.mode(this));
+        intent.putExtra(GameActivity.EXTRA_GESTURE_CONFIG, ControlPrefs.gestures(this).serialize());
         startActivity(intent);
     }
 
@@ -252,8 +279,11 @@ public class LauncherActivity extends Activity {
                 .show();
     }
 
-    private SharedPreferences prefs() {
-        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    private RadioButton radio(String label) {
+        RadioButton button = new RadioButton(this);
+        button.setId(View.generateViewId());
+        button.setText(label);
+        return button;
     }
 
     private TextView text(String value, int sp) {

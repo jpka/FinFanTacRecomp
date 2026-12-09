@@ -57,7 +57,9 @@ with `RelWithDebInfo`.
    copied (about 520 MiB) and its MD5 checked against the USA dump; a
    non-matching dump is refused.
 3. Optionally enable **16:9 3D View** (the same experimental mod as the
-   desktop launcher's Mods page) and choose whether to show on-screen controls.
+   desktop launcher's Mods page) and choose the touch controls: **Gestures**
+   (the default; nothing is drawn over the game), **On-screen pad**, or
+   **None**. **Gesture settings…** changes what each gesture does.
 4. Tap **Play**. Back leaves the game.
 
 Files live in the app's folder, normally
@@ -67,11 +69,58 @@ app deletes this folder, saves included; copy `saves/` off the device first.
 
 ### Controls
 
-A connected controller is picked up through SDL3, as on desktop. The on-screen
-pad and a physical keyboard both use the default desktop keyboard layout from
-`keybinds.ini` (WASD, J/K/U/I, Q/E, 1/3, Enter, Backspace); the on-screen pad
-assumes those keys, so do not rebind them in the app's `keybinds.ini`. FFT
-confirms with **Circle**.
+A connected controller is picked up through SDL3, as on desktop. The touch
+controls and a physical keyboard all use the default desktop keyboard layout
+from `keybinds.ini` (WASD, J/K/U/I, Q/E, 1/3, Enter, Backspace, F5 for game
+speed); the touch controls assume those keys, so do not rebind them in the
+app's `keybinds.ini`. FFT confirms with **Circle**.
+
+#### Gesture controls
+
+With **Gestures** selected, no buttons are drawn over the game. The whole
+screen takes gestures:
+
+| Gesture | Default |
+| --- | --- |
+| Drag one finger anywhere | Left analog stick |
+| Tap | Circle (confirm) |
+| Long press (held while the finger stays down) | Square |
+| Two-finger tap | Cross (cancel) |
+| Two-finger long press (held) | Select |
+| Three-finger tap | Triangle |
+| Three-finger long press (held) | Start |
+| Two-finger swipe left / right | L1 / R1 |
+| Two-finger swipe up / down | L2 / R2 |
+| Three-finger swipe right | Cycle game speed (60/90/120 FPS) |
+| Pinch in, pinch out, other three-finger swipes | Nothing |
+
+The stick floats: where the finger lands is its centre, and dragging away
+from that point tilts it. Drag past full travel and the centre follows the
+finger, so reversing direction responds at once. A long press keeps working
+with the stick, so you can hold its button and steer. Putting down a second
+finger centres the stick and starts a multi-finger gesture; nothing steers
+again until every finger has lifted.
+
+FFT runs its pad in digital mode (`default_mode = "digital"`, `lock_mode =
+true` in `game.toml`), where the runtime folds a controller's left stick onto
+the D-pad. The gesture stick reaches the game the same way, as the player-1
+direction keys, so it behaves like a controller's left stick in this game.
+
+**Gesture settings…** on the launcher sets the button for every gesture
+(any PlayStation button, a D-pad direction, the game-speed toggle or nothing),
+an 8-way or 4-way stick, the stick's deadzone and travel, the long-press and
+tap times, the multi-finger swipe distance, vibration, and an optional in-game
+overlay that shows the stick ring and the name of each button pressed. A test
+pad at the top of the screen shows what each gesture does. Changes save
+immediately and apply the next time you tap **Play**.
+
+With Android's gesture navigation, a swipe in from the side of the screen
+is Back, and Back leaves the game. The gesture layer asks Android to ignore
+that swipe on the lower 200 dp of each side edge, the most Android allows;
+start drags a little away from the edges elsewhere.
+
+The recognizer is plain Java and has a desktop test:
+`android/tests/GestureRecognizerTest.java` (the command is in the file).
 
 ## How the port works
 
@@ -96,7 +145,9 @@ confirms with **Circle**.
 
 The Android port compiles, links and packages for `arm64-v8a` and `x86_64`,
 and the fiber backend passes its switch test on both architectures (natively
-and under qemu). It has **not yet been run on an Android device or emulator
+and under qemu). The gesture controls are covered by a desktop JVM test of
+their recognizer, but have not been tried on a touchscreen either. It has
+**not yet been run on an Android device or emulator
 with a generated game**: boot, rendering, audio, input, performance and
 save/load on real hardware are unverified. Please report results with your
 device model, Android version and `adb logcat -s psxrecomp SDL` output.
