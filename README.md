@@ -58,8 +58,12 @@ python tools/android.py build
 python tools/android.py install
 ```
 
-The app imports and MD5-checks your CUE/BIN, offers the 16:9 3D View mod and
-an on-screen pad, and uses SDL3 controllers. It uses the software renderer.
+The app imports and MD5-checks your CUE/BIN, offers the 16:9 3D View mod, and
+uses SDL3 controllers. Touch play defaults to gesture controls that draw
+nothing over the game: drag anywhere for the left analog stick, tap for
+Circle, two-finger tap for Cross, and so on. Every gesture can be reassigned
+on the launcher's **Gesture settings…** screen. A classic on-screen pad is
+still available. It uses the software renderer.
 The port compiles and packages for `arm64-v8a` and `x86_64` but has not yet
 been run on a device. See [android/README.md](android/README.md).
 

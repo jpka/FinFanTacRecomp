@@ -31,6 +31,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".GestureSettingsActivity"
+            android:exported="false"
+            android:label="Gesture controls" />
+
         <!-- The runtime keeps its state in native globals, so every session
              runs in its own process and that process ends with the game. -->
         <activity
