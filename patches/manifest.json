@@ -1,6 +1,6 @@
 {
   "framework_base": "a7459cddbe2a869477b0cd5530da8963cf9b5d7d",
-  "patch_sha256": "61e793f236e654b4365bf945b56da9ed5a66e0823f51e8f4754f2329da6a3ddc",
+  "patch_sha256": "3c5c204ec341e4385a7ffdb0a4424305496301873fc0b9eedcc3c49d7073bbb9",
   "paths": [
     "docs/beetle-linux.md",
     "docs/beetle-oracle.md",
@@ -43,6 +43,9 @@
     "runtime/tests/test_gpu_wide_gradient_surface.py",
     "runtime/tests/test_launcher_vulkan_option.py",
     "runtime/tests/test_release_zip.py",
+    "runtime/tests/test_spu_end_without_repeat.c",
+    "runtime/tests/test_spu_fidelity.c",
+    "runtime/tests/test_spu_pitch_zero.c",
     "tools/build_beetle_oracle.ps1",
     "tools/compile_overlays.py",
     "tools/package_setup_host.sh",

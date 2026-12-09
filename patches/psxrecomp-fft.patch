@@ -1778,6 +1778,45 @@ index 2431963a..73131af2 100644
      )
      output = base / "release.zip"
      subprocess.run(
+diff --git a/runtime/tests/test_spu_end_without_repeat.c b/runtime/tests/test_spu_end_without_repeat.c
+index 65d12a42..13330cab 100644
+--- a/runtime/tests/test_spu_end_without_repeat.c
++++ b/runtime/tests/test_spu_end_without_repeat.c
+@@ -31,6 +31,8 @@ void audio_trace_event(uint16_t kind, uint32_t a, uint32_t b) {
+ }
+ 
+ void psx_irq_raise(uint32_t bit, uint32_t detail) { (void)bit; (void)detail; }
++/* spu_events stamps whether a write came from an exception handler. */
++int psx_get_in_exception(void) { return 0; }
+ 
+ uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+     (void)data;
+diff --git a/runtime/tests/test_spu_fidelity.c b/runtime/tests/test_spu_fidelity.c
+index beedfed6..799b9e13 100644
+--- a/runtime/tests/test_spu_fidelity.c
++++ b/runtime/tests/test_spu_fidelity.c
+@@ -31,6 +31,8 @@ void psx_irq_raise(uint32_t bit, uint32_t detail) {
+ }
+ 
+ uint64_t psx_get_cycle_count(void) { return 0; }
++/* spu_events stamps whether a write came from an exception handler. */
++int psx_get_in_exception(void) { return 0; }
+ void audio_trace_pcm(int tap, const int16_t *stereo, int frames) {
+     (void)tap; (void)stereo; (void)frames;
+ }
+diff --git a/runtime/tests/test_spu_pitch_zero.c b/runtime/tests/test_spu_pitch_zero.c
+index cde2ca04..a6093040 100644
+--- a/runtime/tests/test_spu_pitch_zero.c
++++ b/runtime/tests/test_spu_pitch_zero.c
+@@ -42,6 +42,8 @@ void audio_trace_event(uint16_t kind, uint32_t a, uint32_t b) {
+ }
+ 
+ void psx_irq_raise(uint32_t bit, uint32_t detail) { (void)bit; (void)detail; }
++/* spu_events stamps whether a write came from an exception handler. */
++int psx_get_in_exception(void) { return 0; }
+ 
+ uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+     (void)data;
 diff --git a/tools/compile_overlays.py b/tools/compile_overlays.py
 index c36f0169..9f8a1f2e 100644
 --- a/tools/compile_overlays.py
@@ -1796,7 +1835,7 @@ index c36f0169..9f8a1f2e 100644
  
  class ShardCandidateCapacityError(RuntimeError):
 diff --git a/tools/package_setup_host.sh b/tools/package_setup_host.sh
-index 977802e3..c16e10e7 100644
+index 977802e3..c16e10e7 100755
 --- a/tools/package_setup_host.sh
 +++ b/tools/package_setup_host.sh
 @@ -212,6 +212,11 @@ for cand in \
@@ -2348,10 +2387,10 @@ index 00000000..8c371330
 +          if(!(SPUControl & 0x8000))
 diff --git a/runtime/include/game_speed.h b/runtime/include/game_speed.h
 new file mode 100644
-index 00000000..1bb35d4f
+index 00000000..8e5ff0aa
 --- /dev/null
 +++ b/runtime/include/game_speed.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,169 @@
 +/*
 + * game_speed.h — player-selectable game speed (60 / 90 / 120 guest frames per
 + * second) that leaves music at its authored tempo and pitch.
@@ -2448,7 +2487,9 @@ index 00000000..1bb35d4f
 + * Once per VBlank the frontend reports total guest cycles, total time spent
 + * waiting in the frame pacer, and a wall-clock sample. Over half-second
 + * windows the module measures the achieved speed and the host's capacity
-+ * (achieved speed / fraction of wall time spent working). */
++ * (achieved speed / fraction of wall time spent working). A gap of more than
++ * 100 ms between two reports is a host stall (pause, menu, window drag,
++ * unreported fast-forward frames) and is left out of the window. */
 +
 +/* Report guest progress: total guest cycles, total pacer-wait ticks and a
 + * wall-clock sample (both in ticks of `wall_freq` per second). Returns 1 if
@@ -2633,10 +2674,10 @@ index 00000000..e42769a2
 +}
 diff --git a/runtime/src/game_speed.c b/runtime/src/game_speed.c
 new file mode 100644
-index 00000000..bf808712
+index 00000000..825d5e93
 --- /dev/null
 +++ b/runtime/src/game_speed.c
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,428 @@
 +/*
 + * game_speed.c — player-selectable 60 / 90 / 120 FPS game speed with music
 + * held at its authored tempo. See game_speed.h for the model.
@@ -2689,10 +2730,15 @@ index 00000000..bf808712
 +#define PACE_Q_STEP 128u
 +/* 33.8688 MHz: guest cycles per wall second at 1x (768 * 44100). */
 +#define PSX_CYCLES_PER_SEC 33868800.0
-+/* Measurement window, and the wall gap treated as a stall (pause, menu,
-+ * window drag, savestate) rather than as slow emulation. */
++/* Measurement window, and the longest gap between two reports that counts
++ * as emulation. A longer one is a host stall (pause or savestate menu, rewind,
++ * window drag, a save, a shader compile, frames the frontend did not report
++ * such as fast-forward) and is left out of the window: counted, a 0.2-2 s
++ * stall read as lost capacity and dropped the pace, often to 1x, for the next
++ * 2 s. Six 60 Hz periods: no host worth pacing above 1x takes that long for
++ * one frame, and the pacer forgives debt from such a stall anyway. */
 +#define MEASURE_WINDOW_S 0.5
-+#define MEASURE_STALL_S 2.0
++#define MEASURE_STALL_S 0.1
 +/* Within this fraction below the paced ratio the host counts as holding it
 + * (pacer rounding, a short hitch the pacer is still repaying). */
 +#define KEEPUP_SLACK 0.02
@@ -2707,7 +2753,9 @@ index 00000000..bf808712
 +static uint32_t s_achieved_q = 0, s_capacity_q = 0;
 +static int s_meas_have = 0, s_raise_votes = 0;
 +static uint32_t s_raise_fit = 0;
++/* Last report, and what the open window has counted since it started. */
 +static uint64_t s_meas_cycles0 = 0, s_meas_idle0 = 0, s_meas_wall0 = 0;
++static uint64_t s_win_cycles = 0, s_win_idle = 0, s_win_wall = 0;
 +
 +static uint32_t nominal_q(void);
 +
@@ -2814,19 +2862,26 @@ index 00000000..bf808712
 +        s_meas_cycles0 = guest_cycles;
 +        s_meas_idle0 = idle_ticks;
 +        s_meas_wall0 = wall_ticks;
++        s_win_cycles = s_win_idle = s_win_wall = 0;
 +        return 0;
 +    }
-+    const uint64_t wall = wall_ticks - s_meas_wall0;
-+    const double wall_s = (double)wall / (double)wall_freq;
-+    if (wall_s < MEASURE_WINDOW_S) return 0;
-+    const double guest_s =
-+        (double)(guest_cycles - s_meas_cycles0) / PSX_CYCLES_PER_SEC;
-+    uint64_t idle = idle_ticks - s_meas_idle0;
-+    if (idle > wall) idle = wall;
++    const uint64_t step = wall_ticks - s_meas_wall0;
++    if ((double)step <= MEASURE_STALL_S * (double)wall_freq) {
++        uint64_t step_idle = idle_ticks - s_meas_idle0;
++        if (step_idle > step) step_idle = step;
++        s_win_cycles += guest_cycles - s_meas_cycles0;
++        s_win_idle += step_idle;
++        s_win_wall += step;
++    }   /* else: a stall, neither work nor speed */
 +    s_meas_cycles0 = guest_cycles;
 +    s_meas_idle0 = idle_ticks;
 +    s_meas_wall0 = wall_ticks;
-+    if (wall_s > MEASURE_STALL_S) return 0;   /* stall, not a speed */
++    const uint64_t wall = s_win_wall;
++    const double wall_s = (double)wall / (double)wall_freq;
++    if (wall_s < MEASURE_WINDOW_S) return 0;
++    const double guest_s = (double)s_win_cycles / PSX_CYCLES_PER_SEC;
++    const uint64_t idle = s_win_idle;
++    s_win_cycles = s_win_idle = s_win_wall = 0;
 +
 +    const double achieved = guest_s / wall_s;
 +    double busy = 1.0 - (double)idle / (double)wall;
@@ -6280,10 +6335,10 @@ index 00000000..792c2174
 +int psx_ws_prim_in_backdrop(void) { abort(); }
 diff --git a/runtime/tests/test_game_speed.c b/runtime/tests/test_game_speed.c
 new file mode 100644
-index 00000000..31324872
+index 00000000..fad38cc0
 --- /dev/null
 +++ b/runtime/tests/test_game_speed.c
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,436 @@
 +/*
 + * test_game_speed.c — 60/90/120 FPS game speed with a real-time music clock.
 + *
@@ -6601,6 +6656,31 @@ index 00000000..31324872
 +    sim_run(3.0, 1.0);
 +    game_speed_pace_ratio(&num, &den);
 +    CHECK(num == 2 && den == 1, "stall: paced ratio unchanged");
++
++    /* Short stalls (a quick save from the savestate menu, a window drag, a
++     * shader compile) are not lost capacity either: the pace holds through
++     * them instead of dropping (to 1x for the longer ones) for 2 s. */
++    {
++        static const double stalls[] = { 0.15, 0.4, 1.0, 1.9 };
++        double lowest = 10.0;
++        for (int i = 0; i < 4; i++) {
++            sim_run(3.0, 1.3);
++            s_wall += WALL_HZ * stalls[i];
++            for (int k = 0; k < 30; k++) {
++                sim_run(3.0, 0.1);
++                if (pace_ratio() < lowest) lowest = pace_ratio();
++            }
++        }
++        CHECK(lowest == 2.0, "short stalls: paced ratio never drops");
++    }
++
++    /* Frames the frontend does not report (fast-forward held for a second)
++     * leave the next window clean. */
++    s_cycles += 33868800.0 * 4.0;
++    s_wall += WALL_HZ * 1.0;
++    sim_run(3.0, 1.0);
++    game_speed_pace_ratio(&num, &den);
++    CHECK(num == 2 && den == 1, "unreported fast-forward: paced ratio unchanged");
 +
 +    /* Savestate load moves the guest clock back: no bogus measurement. */
 +    s_cycles -= 33868800.0 * 10.0;
