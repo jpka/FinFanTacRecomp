@@ -1,6 +1,6 @@
 {
   "framework_base": "a7459cddbe2a869477b0cd5530da8963cf9b5d7d",
-  "patch_sha256": "7804c0326d6454a3c4445bf542fbf48f72e584c772bd579fdc511a7ae7c7a0a1",
+  "patch_sha256": "61e793f236e654b4365bf945b56da9ed5a66e0823f51e8f4754f2329da6a3ddc",
   "paths": [
     "docs/beetle-linux.md",
     "docs/beetle-oracle.md",
@@ -13,6 +13,7 @@
     "runtime/include/gpu_sw_renderer.h",
     "runtime/include/host_keymap.h",
     "runtime/include/mod_plugins.h",
+    "runtime/include/spu.h",
     "runtime/include/timers.h",
     "runtime/runtime.cmake",
     "runtime/src/beetle_debug_server.c",

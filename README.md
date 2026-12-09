@@ -118,15 +118,33 @@ Music stays at its original pitch and tempo:
   faster. The on-screen message names the counter.
 - If no root counter is clearly responsible, the message says *tempo follows
   game*: pitch stays correct, but songs play faster.
+- The selected speed is a ceiling. Battles and event scenes are much heavier
+  than menus and the world map, and a slower PC may not reach 90 or 120 FPS
+  there. In that case the game does not run flat out: its speed would swing
+  from moment to moment, and the sound would skip around menus, effects and
+  sound effects. Instead the runtime measures how fast the PC can go and
+  holds the game at a steady speed with about 15% to spare, for example
+  1.4x instead of 2x. The sound chip and the music counter run at exactly
+  that speed. When the scene gets lighter, the speed climbs back after a
+  couple of seconds.
+- If the sound buffer runs low after a slowdown, the sound chip briefly makes
+  a few percent more samples until the buffer is full again. Pitch and tempo
+  do not change; only the buffering does.
 
 Movies, which use XA streaming, always play at 60 FPS. A faster speed resumes
 when the movie ends. Game speed is unavailable in netplay. On a 60 Hz display,
 90 and 120 FPS present about 60 frames per second while the game updates at
 the selected rate. A 120 Hz display shows every frame at 120 FPS.
 
-This feature has not yet been checked in live FFT play. The `game_speed` TCP
-debug command reports which interrupt plays the music notes and which counter
-is held at real time.
+Checked in live FFT play on a battle savestate (idle and in the battle
+menus) and on the world map, including on a heavily throttled CPU. The
+`game_speed` TCP debug command reports which interrupt plays the music notes,
+which counter is held at real time, the speed the game is held at
+(`pace_ratio`), the sound clock (`audio_ratio`), and the speed and capacity
+last measured (`achieved_x1000`, `capacity_x1000`). `game_speed fps=90`
+selects a speed the same way the hotkey does. `spu_events` now stamps each
+key-on and key-off with the audio sample clock and whether an interrupt
+handler wrote it.
 
 ## Supported third-party mods
 
